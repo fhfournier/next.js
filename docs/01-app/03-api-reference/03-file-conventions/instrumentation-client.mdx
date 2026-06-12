@@ -129,6 +129,15 @@ The available hooks are:
 | `onRouterTransitionStart`           | The navigation is dispatched.            |
 | `unstable_onRouterTransitionCommit` | The first destination UI and URL commit. |
 
+`unstable_onRouterTransitionCommit` is the only hook that receives route and prefetch information. Its event includes:
+
+- `routes`: Active route patterns in the destination UI. The primary `children` route is first, followed by parallel slots in deterministic order.
+- `previousRoutes`: Active route patterns before the navigation.
+- `prefetch`: Whether the navigation used a fully cached route (`hit-route`), a cached shell with dynamic data remaining (`hit-shell`), no matching prefetch (`miss`), or did not use prefetching (`none`).
+- `prefetchIntent`: Whether the clicked link used `prefetch={true}` (`full`), the default automatic behavior (`auto`), or disabled/non-link prefetching (`none`).
+
+Route entries use filesystem-style patterns, so a navigation to `/blog/hello` may report `/blog/[slug]`.
+
 Hook errors are isolated and do not affect navigation or other hooks.
 
 ## Performance considerations

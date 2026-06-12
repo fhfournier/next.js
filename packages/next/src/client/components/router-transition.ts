@@ -1,12 +1,27 @@
 import type {
+  FlightRouterState,
+  Segment,
+} from '../../shared/lib/app-router-types'
+import {
+  DEFAULT_SEGMENT_KEY,
+  isGroupSegment,
+  NOT_FOUND_SEGMENT_KEY,
+} from '../../shared/lib/segment'
+import { segmentToSourcePagePathname } from './router-reducer/compute-changed-path'
+import type {
   ClientInstrumentationHooks,
   ClientInstrumentationModules,
+  RouterTransitionPrefetch,
+  RouterTransitionPrefetchIntent,
   RouterTransitionType,
 } from '../router-transition-types'
 
 type RouterTransitionRecord = {
   id: string
   type: RouterTransitionType
+  previousRoutes: string[]
+  prefetch: RouterTransitionPrefetch
+  prefetchIntent: RouterTransitionPrefetchIntent
   committed: boolean
 }
 
@@ -66,7 +81,9 @@ function getActiveTransition(id: string | null): RouterTransitionRecord | null {
 
 export function startRouterTransition(
   url: string,
-  type: RouterTransitionType
+  type: RouterTransitionType,
+  previousTree: FlightRouterState,
+  prefetchIntent: RouterTransitionPrefetchIntent
 ): string | null {
   if (!process.env.__NEXT_INSTRUMENTATION_CLIENT_ROUTER_TRANSITION_EVENTS) {
     callHooks((hooks) => hooks.onRouterTransitionStart?.(url, type))
@@ -81,6 +98,9 @@ export function startRouterTransition(
   const record: RouterTransitionRecord = {
     id,
     type,
+    previousRoutes: getActiveRoutePaths(previousTree),
+    prefetch: 'none',
+    prefetchIntent,
     committed: false,
   }
   activeTransition = record
@@ -94,7 +114,25 @@ export function startRouterTransition(
   return id
 }
 
-export function commitRouterTransition(id: string | null, url: string): void {
+export function setRouterTransitionPrefetch(
+  id: string | null,
+  prefetch: RouterTransitionPrefetch
+): void {
+  const record = getActiveTransition(id)
+  if (record !== null) {
+    // A route prediction can provide a tree after the prefetch cache misses.
+    // Preserve the miss instead of later reclassifying it as a shell hit.
+    if (record.prefetch !== 'miss') {
+      record.prefetch = prefetch
+    }
+  }
+}
+
+export function commitRouterTransition(
+  id: string | null,
+  url: string,
+  tree: FlightRouterState
+): void {
   const record = getActiveTransition(id)
   if (record === null || record.committed) {
     return
@@ -105,6 +143,79 @@ export function commitRouterTransition(id: string | null, url: string): void {
     hooks.unstable_onRouterTransitionCommit?.(url, record.type, {
       id: record.id,
       timestamp: timestamp(),
+      routes: getActiveRoutePaths(tree),
+      previousRoutes: record.previousRoutes,
+      prefetch: record.prefetch,
+      prefetchIntent: record.prefetchIntent,
     })
   )
+}
+
+function classifySegment(segment: Segment): {
+  path: string | null
+  isPage: boolean
+} {
+  const sourceSegment = segmentToSourcePagePathname(segment)
+  if (sourceSegment === 'page') {
+    return { path: null, isPage: true }
+  }
+  if (
+    sourceSegment === '' ||
+    sourceSegment === '(__SLOT__)' ||
+    isGroupSegment(sourceSegment)
+  ) {
+    return { path: null, isPage: false }
+  }
+  if (sourceSegment === DEFAULT_SEGMENT_KEY) {
+    return { path: 'default', isPage: false }
+  }
+  if (sourceSegment === NOT_FOUND_SEGMENT_KEY) {
+    return { path: '_not-found', isPage: false }
+  }
+  return { path: sourceSegment, isPage: false }
+}
+
+export function getActiveRoutePaths(tree: FlightRouterState): string[] {
+  const routes: Array<{ path: string; primary: boolean }> = []
+
+  function visit(
+    node: FlightRouterState,
+    segments: string[],
+    primary: boolean
+  ): void {
+    const segment = classifySegment(node[0])
+    const nextSegments =
+      segment.path === null ? segments : [...segments, segment.path]
+    const parallelRoutes = node[1]
+    const keys = Object.keys(parallelRoutes)
+
+    if (keys.length === 0 || segment.isPage) {
+      routes.push({
+        path: `/${nextSegments.join('/')}`,
+        primary,
+      })
+      return
+    }
+
+    if (parallelRoutes.children !== undefined) {
+      visit(parallelRoutes.children, nextSegments, primary)
+    }
+
+    for (const key of keys.sort()) {
+      if (key === 'children') {
+        continue
+      }
+      visit(parallelRoutes[key], [...nextSegments, `@${key}`], false)
+    }
+  }
+
+  visit(tree, [], true)
+  return routes
+    .sort((a, b) => {
+      if (a.primary !== b.primary) {
+        return a.primary ? -1 : 1
+      }
+      return a.path.localeCompare(b.path)
+    })
+    .map((route) => route.path)
 }
