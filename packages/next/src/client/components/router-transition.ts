@@ -5,6 +5,7 @@ import type {
 } from '../router-transition-types'
 
 let instrumentationModules: readonly ClientInstrumentationHooks[] = []
+let nextTransitionId = 0
 
 export function initializeRouterTransitionModules(
   modules: ClientInstrumentationModules
@@ -27,9 +28,33 @@ function callHooks(invoke: (hooks: ClientInstrumentationHooks) => void): void {
   }
 }
 
+function timestamp(): number {
+  return performance.timeOrigin + performance.now()
+}
+
 export function startRouterTransition(
   url: string,
   type: RouterTransitionType
 ): void {
-  callHooks((hooks) => hooks.onRouterTransitionStart?.(url, type))
+  if (!process.env.__NEXT_INSTRUMENTATION_CLIENT_ROUTER_TRANSITION_EVENTS) {
+    callHooks((hooks) => hooks.onRouterTransitionStart?.(url, type))
+    return
+  }
+
+  if (
+    !instrumentationModules.some(
+      (hooks) => typeof hooks.onRouterTransitionStart === 'function'
+    )
+  ) {
+    return
+  }
+
+  const id = `${Date.now().toString(36)}-${(++nextTransitionId).toString(36)}`
+
+  callHooks((hooks) =>
+    hooks.onRouterTransitionStart?.(url, type, {
+      id,
+      timestamp: timestamp(),
+    })
+  )
 }
