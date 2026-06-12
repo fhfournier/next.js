@@ -5,11 +5,18 @@ export type RouterTransitionStartEvent = {
   timestamp: number
 }
 
+export type RouterTransitionCommitEvent = RouterTransitionStartEvent
+
 export type ClientInstrumentationHooks = {
   onRouterTransitionStart?: (
     url: string,
     navigationType: RouterTransitionType,
     event?: RouterTransitionStartEvent
+  ) => void
+  unstable_onRouterTransitionCommit?: (
+    url: string,
+    navigationType: RouterTransitionType,
+    event: RouterTransitionCommitEvent
   ) => void
 }
 

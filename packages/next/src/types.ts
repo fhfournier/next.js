@@ -46,6 +46,7 @@ export type { Instrumentation } from './server/instrumentation/types'
 export type {
   RouterTransitionType,
   RouterTransitionStartEvent,
+  RouterTransitionCommitEvent,
 } from './client/router-transition-types'
 
 /**
