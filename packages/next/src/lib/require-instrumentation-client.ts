@@ -1,8 +1,8 @@
 /**
- * This module imports the client instrumentation hook from the project root.
+ * This module imports the configured client instrumentation modules.
  *
  * The `private-next-instrumentation-client` module is automatically aliased to
- * the `instrumentation-client.ts` file in the project root by webpack or turbopack.
+ * a generated module array by webpack or turbopack.
  */
 if (process.env.NODE_ENV === 'development') {
   const measureName = 'Client Instrumentation Hook'
