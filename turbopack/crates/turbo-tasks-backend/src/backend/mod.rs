@@ -451,7 +451,8 @@ impl TurboTasksBackend {
         self.assert_not_persistent_calling_transient(reader, task_id, /* cell_id */ None);
 
         let mut ctx = self.execute_context(turbo_tasks);
-        let need_reader_task = if self.should_track_dependencies()
+        // `Some(reader_id)` when this read should track an output-dependency edge back to `reader`.
+        let reader_id = if self.should_track_dependencies()
             && !matches!(options.tracking, ReadTracking::Untracked)
             && let Some(reader_id) = reader
             && reader_id != task_id
@@ -460,15 +461,10 @@ impl TurboTasksBackend {
         } else {
             None
         };
-        let (mut task, mut reader_task) = if let Some(reader_id) = need_reader_task {
-            // Having a task_pair here is not optimal, but otherwise this would lead to a race
-            // condition. See below.
-            // TODO(sokra): solve that in a more performant way.
-            let (task, reader) = ctx.task_pair(task_id, reader_id, TaskDataCategory::All);
-            (task, Some(reader))
-        } else {
-            (ctx.task(task_id, TaskDataCategory::All), None)
-        };
+        // Lock the target task alone. The reader is locked separately and only when an output edge
+        // actually needs to be installed (see the forward-first install below), so the common fast
+        // path never holds two shard locks at once.
+        let mut task = ctx.task(task_id, TaskDataCategory::All);
 
         fn listen_to_done_event(
             reader_description: Option<EventDescription>,
@@ -520,7 +516,6 @@ impl TurboTasksBackend {
                 .is_some_and(|t| !t.native_fn.is_root)
             {
                 drop(task);
-                drop(reader_task);
                 panic!(
                     "Strongly consistent read of non-root task {} (reader: {}). The `root` \
                      attribute is missing on the task.",
@@ -667,7 +662,6 @@ impl TurboTasksBackend {
                         )
                     }
                 });
-                drop(reader_task);
                 drop(task);
                 if !task_ids_to_schedule.is_empty() {
                     let mut queue = AggregationUpdateQueue::new();
@@ -679,9 +673,16 @@ impl TurboTasksBackend {
             }
         }
 
-        let reader_description = reader_task
-            .as_ref()
-            .map(|r| EventDescription::new(|| r.get_task_desc_fn()));
+        // Build the reader's description from its id (not from a held guard), so the cold listener
+        // / recompute paths can name the reader without keeping a second task lock alive.
+        // The description producer is only invoked lazily when an event note is actually
+        // rendered.
+        let reader_description = reader_id.map(|reader_id| {
+            let tt = turbo_tasks.pin();
+            EventDescription::new(move || {
+                move || tt.backend().debug_get_task_description(reader_id)
+            })
+        });
         if let Some(value) = check_in_progress(&task, reader_description.clone(), options.tracking)
         {
             return value;
@@ -693,7 +694,7 @@ impl TurboTasksBackend {
                 OutputValue::Output(task) => Ok(Ok(RawVc::TaskOutput(*task))),
                 OutputValue::Error(error) => Err(error.clone()),
             };
-            if let Some(mut reader_task) = reader_task.take()
+            if let Some(reader_id) = reader_id
                 && options.tracking.should_track(result.is_err())
                 && (!task.immutable() || cfg!(feature = "verify_immutable"))
             {
@@ -704,35 +705,41 @@ impl TurboTasksBackend {
                     dependent_task = ?reader
                 )
                 .entered();
-                let mut queue = LeafDistanceUpdateQueue::new();
-                let reader = reader.unwrap();
-                if task.add_output_dependent(reader) {
-                    // Ensure that dependent leaf distance is strictly monotonic increasing
+                drop(task);
+
+                // Install the forward edge first under the reader lock alone, then the reverse edge
+                // under the target lock alone. See the matching comment in `try_read_task_cell`:
+                // making the forward edge visible before the reverse edge keeps the invalidator's
+                // reverse→forward cross-check consistent without holding both locks at once. The
+                // reverse edge is only needed for a genuinely-new edge (a re-read finds the forward
+                // edge already in the reader's current/outdated set, so the reverse edge exists).
+                let mut reader_task = ctx.task(reader_id, TaskDataCategory::All);
+                let reader_leaf_distance =
+                    reader_task.get_leaf_distance().copied().unwrap_or_default();
+                let need_reverse = !reader_task.remove_outdated_output_dependencies(&task_id)
+                    && reader_task.add_output_dependencies(task_id);
+                drop(reader_task);
+
+                if need_reverse {
+                    let mut queue = LeafDistanceUpdateQueue::new();
+                    let mut task = ctx.task(task_id, TaskDataCategory::All);
+                    let added = task.add_output_dependent(reader_id);
+                    debug_assert!(
+                        added,
+                        "reverse output edge already present though forward edge was new"
+                    );
+                    // Ensure that dependent leaf distance is strictly monotonic increasing.
                     let leaf_distance = task.get_leaf_distance().copied().unwrap_or_default();
-                    let reader_leaf_distance =
-                        reader_task.get_leaf_distance().copied().unwrap_or_default();
+                    drop(task);
                     if reader_leaf_distance.distance <= leaf_distance.distance {
                         queue.push(
-                            reader,
+                            reader_id,
                             leaf_distance.distance,
                             leaf_distance.max_distance_in_buffer,
                         );
                     }
+                    queue.execute(&mut ctx);
                 }
-
-                drop(task);
-
-                // Note: We use `task_pair` earlier to lock the task and its reader at the same
-                // time. If we didn't and just locked the reader here, an invalidation could occur
-                // between grabbing the locks. If that happened, and if the task is "outdated" or
-                // doesn't have the dependency edge yet, the invalidation would be lost.
-
-                if !reader_task.remove_outdated_output_dependencies(&task_id) {
-                    let _ = reader_task.add_output_dependencies(task_id);
-                }
-                drop(reader_task);
-
-                queue.execute(&mut ctx);
             } else {
                 drop(task);
             }
@@ -743,7 +750,6 @@ impl TurboTasksBackend {
                     .into()
             });
         }
-        drop(reader_task);
 
         let note = EventDescription::new(|| {
             move || {
@@ -781,43 +787,72 @@ impl TurboTasksBackend {
     ) -> Result<Result<TypedCellContent, EventListener>> {
         self.assert_not_persistent_calling_transient(reader, task_id, Some(cell));
 
-        fn add_cell_dependency(
-            task_id: TaskId,
+        // Install a cell dependency edge **forward-first** without holding both task locks at once.
+        //
+        // The forward edge (`cell_dependencies` on the reader) and the reverse edge
+        // (`cell_dependents` on the target) used to be written together under a `task_pair` so they
+        // became visible atomically. That is not required: it is sufficient to make the forward
+        // edge visible *before* the reverse edge. The invalidator finds readers via the reverse
+        // edge and then cross-checks the reader's forward set; if it ever saw the reverse edge
+        // without the forward edge it would skip (and lose) the invalidation. Writing the forward
+        // edge first and releasing the reader lock before taking the target lock guarantees that
+        // any thread observing the reverse edge also observes the forward edge (happens-before via
+        // lock release/acquire), so that window never opens. The opposite skew (forward present,
+        // reverse absent) is harmless: readers are enumerated via the reverse edge.
+        //
+        // Returns whether the reverse edge still needs to be installed on the target. This is only
+        // the case for a genuinely-new edge: a re-read leaves the edge in the reader's `outdated`
+        // set (it is copied there at execution start) and/or its current set, so `remove_outdated`
+        // / `add` report that nothing new was inserted and the reverse edge already exists.
+        fn install_forward_cell_dependency(
+            mut reader_task: impl TaskGuard,
+            target: CellRef,
+            key: Option<u64>,
+        ) -> bool {
+            let need_reverse = if let Some(k) = key {
+                !reader_task.remove_outdated_cell_dependencies_hashed(&(target, k))
+                    && reader_task.add_cell_dependencies_hashed((target, k))
+            } else {
+                !reader_task.remove_outdated_cell_dependencies(&target)
+                    && reader_task.add_cell_dependencies(target)
+            };
+            drop(reader_task);
+            need_reverse
+        }
+
+        // Cold-path edge install used on the cell-missing bail paths, where the target (`task`) and
+        // the reader (`reader_task`) are already held together via `task_pair`. With both locks
+        // held the forward and reverse edges become visible atomically when the guards release, so
+        // their relative write order does not matter here (unlike the fast path above, which holds
+        // only one lock at a time and must order forward-before-reverse).
+        fn add_cell_dependency_locked(
             mut task: impl TaskGuard,
-            reader: Option<TaskId>,
             reader_task: Option<impl TaskGuard>,
+            task_id: TaskId,
+            reader_id: Option<TaskId>,
             cell: CellId,
             key: Option<u64>,
         ) {
             if let Some(mut reader_task) = reader_task
                 && (!task.immutable() || cfg!(feature = "verify_immutable"))
             {
-                let reader = reader.unwrap();
+                let reader = reader_id.unwrap();
                 let reverse = CellRef { task: reader, cell };
-                if let Some(k) = key {
-                    let _ = task.add_cell_dependents_hashed((reverse, k));
-                } else {
-                    let _ = task.add_cell_dependents(reverse);
-                }
-                drop(task);
-
-                // Note: We use `task_pair` earlier to lock the task and its reader at the same
-                // time. If we didn't and just locked the reader here, an invalidation could occur
-                // between grabbing the locks. If that happened, and if the task is "outdated" or
-                // doesn't have the dependency edge yet, the invalidation would be lost.
-
                 let target = CellRef {
                     task: task_id,
                     cell,
                 };
                 if let Some(k) = key {
+                    let _ = task.add_cell_dependents_hashed((reverse, k));
                     if !reader_task.remove_outdated_cell_dependencies_hashed(&(target, k)) {
                         let _ = reader_task.add_cell_dependencies_hashed((target, k));
                     }
-                } else if !reader_task.remove_outdated_cell_dependencies(&target) {
-                    let _ = reader_task.add_cell_dependencies(target);
+                } else {
+                    let _ = task.add_cell_dependents(reverse);
+                    if !reader_task.remove_outdated_cell_dependencies(&target) {
+                        let _ = reader_task.add_cell_dependencies(target);
+                    }
                 }
-                drop(reader_task);
             }
         }
 
@@ -827,19 +862,20 @@ impl TurboTasksBackend {
         } = options;
 
         let mut ctx = self.execute_context(turbo_tasks);
-        let (mut task, reader_task) = if self.should_track_dependencies()
+        let reader_id = if self.should_track_dependencies()
             && !matches!(tracking, ReadCellTracking::Untracked)
             && let Some(reader_id) = reader
             && reader_id != task_id
         {
-            // Having a task_pair here is not optimal, but otherwise this would lead to a race
-            // condition. See below.
-            // TODO(sokra): solve that in a more performant way.
-            let (task, reader) = ctx.task_pair(task_id, reader_id, TaskDataCategory::All);
-            (task, Some(reader))
+            Some(reader_id)
         } else {
-            (ctx.task(task_id, TaskDataCategory::All), None)
+            None
         };
+
+        // Lock the target task alone to read the cell. The reader is locked separately (and only
+        // when an edge actually needs to be installed) so that the common fast path never holds two
+        // shard locks at once. See `install_forward_cell_dependency`.
+        let mut task = ctx.task(task_id, TaskDataCategory::All);
 
         let content = if final_read_hint {
             task.remove_cell_data(&cell)
@@ -847,14 +883,53 @@ impl TurboTasksBackend {
             task.get_cell_data(&cell).cloned()
         };
         if let Some(content) = content {
-            if tracking.should_track(false) {
-                add_cell_dependency(task_id, task, reader, reader_task, cell, tracking.key());
+            if let Some(reader_id) = reader_id
+                && tracking.should_track(false)
+                && (!task.immutable() || cfg!(feature = "verify_immutable"))
+            {
+                drop(task);
+                let target = CellRef {
+                    task: task_id,
+                    cell,
+                };
+                let need_reverse = install_forward_cell_dependency(
+                    ctx.task(reader_id, TaskDataCategory::All),
+                    target,
+                    tracking.key(),
+                );
+                if need_reverse {
+                    let reverse = CellRef {
+                        task: reader_id,
+                        cell,
+                    };
+                    let mut task = ctx.task(task_id, TaskDataCategory::All);
+                    if let Some(k) = tracking.key() {
+                        let _ = task.add_cell_dependents_hashed((reverse, k));
+                    } else {
+                        let _ = task.add_cell_dependents(reverse);
+                    }
+                }
             }
             return Ok(Ok(TypedCellContent(
                 cell.type_id,
                 CellContent(Some(content)),
             )));
         }
+
+        // Content was not found: we fall into the cold recompute/listen path, which needs the
+        // reader task's description for listener notes (and, on the cell-missing bail paths, an
+        // edge install). Re-acquire the reader alongside the target via `task_pair` — this is the
+        // rare path (the cell has to be recomputed), so the two-shard lock is not on the hot path.
+        // Drop the target-only guard first: `task_pair` acquires both shards and the lock counter
+        // forbids holding the old guard across that acquisition.
+        let reader_task = if let Some(reader_id) = reader_id {
+            drop(task);
+            let (t, r) = ctx.task_pair(task_id, reader_id, TaskDataCategory::All);
+            task = t;
+            Some(r)
+        } else {
+            None
+        };
 
         let in_progress = task.get_in_progress();
         if matches!(
@@ -872,7 +947,14 @@ impl TurboTasksBackend {
         let Some(max_id) = max_id else {
             let task_desc = task.get_task_description();
             if tracking.should_track(true) {
-                add_cell_dependency(task_id, task, reader, reader_task, cell, tracking.key());
+                add_cell_dependency_locked(
+                    task,
+                    reader_task,
+                    task_id,
+                    reader_id,
+                    cell,
+                    tracking.key(),
+                );
             }
             bail!(
                 "Cell {cell:?} no longer exists in task {task_desc} (no cell of this type exists)",
@@ -881,7 +963,14 @@ impl TurboTasksBackend {
         if cell.index >= max_id {
             let task_desc = task.get_task_description();
             if tracking.should_track(true) {
-                add_cell_dependency(task_id, task, reader, reader_task, cell, tracking.key());
+                add_cell_dependency_locked(
+                    task,
+                    reader_task,
+                    task_id,
+                    reader_id,
+                    cell,
+                    tracking.key(),
+                );
             }
             bail!("Cell {cell:?} no longer exists in task {task_desc} (index out of bounds)");
         }

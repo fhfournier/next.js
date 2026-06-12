@@ -10,31 +10,6 @@ use hashbrown::raw::{Bucket, RawTable};
 
 type RwLockWriteTableGuard<'a, K, V> = RwLockWriteGuard<'a, RawTable<(K, SharedValue<V>)>>;
 
-/// Instrumentation for `get_multiple_mut` (the `task_pair` lock dance), gated behind the
-/// `measure_task_pair` feature so it has zero cost in normal builds.
-///
-/// `CROSS_SHARD_CALLS` counts cross-shard `get_multiple_mut` calls (the same-shard case never
-/// contends on two locks). `RETRIES` is retained for snapshot-format compatibility but is now
-/// always `0`: the cross-shard path acquires both shards in a globally-consistent order, so the
-/// deadlock-avoidance release-and-retry loop no longer exists. A non-zero value would indicate a
-/// regression in that ordering invariant.
-#[cfg(feature = "measure_task_pair")]
-pub mod measure {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub(super) static CROSS_SHARD_CALLS: AtomicU64 = AtomicU64::new(0);
-    pub(super) static RETRIES: AtomicU64 = AtomicU64::new(0);
-
-    /// Returns `(cross_shard_calls, retries)` accumulated so far. `retries` is always `0` now that
-    /// the cross-shard path uses consistent lock ordering instead of retrying.
-    pub fn snapshot() -> (u64, u64) {
-        (
-            CROSS_SHARD_CALLS.load(Ordering::Relaxed),
-            RETRIES.load(Ordering::Relaxed),
-        )
-    }
-}
-
 pub enum RefMut<'a, K, V> {
     Base(dashmap::mapref::one::RefMut<'a, K, V>),
     Simple {
@@ -207,9 +182,6 @@ where
             },
         )
     } else {
-        #[cfg(feature = "measure_task_pair")]
-        measure::CROSS_SHARD_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         // Acquire the two shards in a globally-consistent order (lowest shard index first). Because
         // `s1 != s2` here, the two indices are strictly ordered, and every thread that needs this
         // same pair locks the lower index before the higher one. That total order makes a deadlock
