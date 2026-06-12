@@ -37,6 +37,11 @@ export type ClientInstrumentationHooks = {
     navigationType: RouterTransitionType,
     event: RouterTransitionCommitEvent
   ) => void
+  unstable_onRouterTransitionSettled?: (
+    url: string,
+    navigationType: RouterTransitionType,
+    event: RouterTransitionEvent
+  ) => void
   unstable_onRouterTransitionRouteMismatch?: (
     url: string,
     navigationType: RouterTransitionType,
