@@ -723,11 +723,9 @@ impl TurboTasksBackend {
                 if need_reverse {
                     let mut queue = LeafDistanceUpdateQueue::new();
                     let mut task = ctx.task(task_id, TaskDataCategory::All);
-                    let added = task.add_output_dependent(reader_id);
-                    debug_assert!(
-                        added,
-                        "reverse output edge already present though forward edge was new"
-                    );
+                    // `push` appends without dedup; the no-duplicate invariant (forward edge was
+                    // new ⟹ reverse edge is new) is checked by a debug assertion inside `push`.
+                    task.push_output_dependent(reader_id);
                     // Ensure that dependent leaf distance is strictly monotonic increasing.
                     let leaf_distance = task.get_leaf_distance().copied().unwrap_or_default();
                     drop(task);
@@ -825,6 +823,11 @@ impl TurboTasksBackend {
         // held the forward and reverse edges become visible atomically when the guards release, so
         // their relative write order does not matter here (unlike the fast path above, which holds
         // only one lock at a time and must order forward-before-reverse).
+        //
+        // The reverse edge (`cell_dependents`) is a list, not a set, so we must only `push` it when
+        // the forward edge was genuinely newly inserted on the reader — otherwise a re-read would
+        // append a duplicate. Compute `need_reverse` from the forward edge exactly like the fast
+        // path and gate the reverse `push` on it.
         fn add_cell_dependency_locked(
             mut task: impl TaskGuard,
             reader_task: Option<impl TaskGuard>,
@@ -843,14 +846,17 @@ impl TurboTasksBackend {
                     cell,
                 };
                 if let Some(k) = key {
-                    let _ = task.add_cell_dependents_hashed((reverse, k));
-                    if !reader_task.remove_outdated_cell_dependencies_hashed(&(target, k)) {
-                        let _ = reader_task.add_cell_dependencies_hashed((target, k));
+                    let need_reverse = !reader_task
+                        .remove_outdated_cell_dependencies_hashed(&(target, k))
+                        && reader_task.add_cell_dependencies_hashed((target, k));
+                    if need_reverse {
+                        task.push_cell_dependents_hashed((reverse, k));
                     }
                 } else {
-                    let _ = task.add_cell_dependents(reverse);
-                    if !reader_task.remove_outdated_cell_dependencies(&target) {
-                        let _ = reader_task.add_cell_dependencies(target);
+                    let need_reverse = !reader_task.remove_outdated_cell_dependencies(&target)
+                        && reader_task.add_cell_dependencies(target);
+                    if need_reverse {
+                        task.push_cell_dependents(reverse);
                     }
                 }
             }
@@ -903,10 +909,12 @@ impl TurboTasksBackend {
                         cell,
                     };
                     let mut task = ctx.task(task_id, TaskDataCategory::All);
+                    // `push` appends without dedup; uniqueness is guaranteed by `need_reverse`
+                    // (the forward edge was newly inserted) and checked by a debug assertion.
                     if let Some(k) = tracking.key() {
-                        let _ = task.add_cell_dependents_hashed((reverse, k));
+                        task.push_cell_dependents_hashed((reverse, k));
                     } else {
-                        let _ = task.add_cell_dependents(reverse);
+                        task.push_cell_dependents(reverse);
                     }
                 }
             }
