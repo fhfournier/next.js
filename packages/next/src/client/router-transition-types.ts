@@ -20,7 +20,9 @@ export type RouterTransitionCommitEvent = RouterTransitionStartEvent & {
   prefetchIntent: RouterTransitionPrefetchIntent
 }
 
-export type RouterTransitionAbortEvent = RouterTransitionStartEvent & {
+export type RouterTransitionEvent = RouterTransitionStartEvent
+
+export type RouterTransitionAbortEvent = RouterTransitionEvent & {
   reason: 'superseded' | 'hard-navigation' | 'error'
 }
 
@@ -34,6 +36,11 @@ export type ClientInstrumentationHooks = {
     url: string,
     navigationType: RouterTransitionType,
     event: RouterTransitionCommitEvent
+  ) => void
+  unstable_onRouterTransitionRouteMismatch?: (
+    url: string,
+    navigationType: RouterTransitionType,
+    event: RouterTransitionEvent
   ) => void
   unstable_onRouterTransitionAbort?: (
     url: string,

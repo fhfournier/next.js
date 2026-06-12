@@ -49,6 +49,7 @@ export type {
   RouterTransitionPrefetchIntent,
   RouterTransitionStartEvent,
   RouterTransitionCommitEvent,
+  RouterTransitionEvent,
   RouterTransitionAbortEvent,
 } from './client/router-transition-types'
 
